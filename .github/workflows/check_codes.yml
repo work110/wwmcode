@@ -42,13 +42,15 @@ jobs:
         run: python -m playwright install --with-deps chromium
 
       - name: Check WWM codes
+        id: check_codes
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           TEST_NOTIFICATION: ${{ github.event_name == 'workflow_dispatch' && inputs.test_notification || 'false' }}
         run: python check_codes.py
 
       - name: Save watcher state
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.test_notification != true }}
+        # Persist notification checkpoints even if a later Discord request fails.
+        if: ${{ !cancelled() && steps.check_codes.outcome != 'skipped' && (github.event_name != 'workflow_dispatch' || inputs.test_notification != true) }}
         run: |
           if git diff --quiet -- data/codes.json; then
             echo "No state change to commit."

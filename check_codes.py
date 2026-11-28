@@ -1,7 +1,9 @@
 import json
+import math
 import os
 import re
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -199,10 +201,33 @@ def send_discord(code: str, test: bool = False) -> None:
         "allowed_mentions": {"parse": []},
     }
 
-    r = requests.post(WEBHOOK, json=payload, timeout=25)
-    if r.status_code not in (200, 204):
-        raise RuntimeError(f"Discord webhook failed: HTTP {r.status_code} {r.text[:300]}")
-    print(f"[INFO] Discord notification sent for {code}")
+    for attempt in range(6):
+        r = requests.post(WEBHOOK, json=payload, timeout=25)
+        if r.status_code in (200, 204):
+            print(f"[INFO] Discord notification sent for {code}")
+            # Pace backlog delivery even before Discord returns a 429.
+            time.sleep(0.5)
+            return
+        if r.status_code != 429:
+            raise RuntimeError(f"Discord webhook failed: HTTP {r.status_code} {r.text[:300]}")
+        if attempt == 5:
+            raise RuntimeError("Discord rate limit persisted after 5 retries.")
+        retry_after = r.headers.get("Retry-After", 1)
+        try:
+            retry_after = r.json().get("retry_after", retry_after)
+        except (ValueError, AttributeError):
+            pass
+        try:
+            delay = float(retry_after)
+        except (ValueError, TypeError, AttributeError):
+            delay = 1.0
+        if not math.isfinite(delay) or delay < 0:
+            delay = 1.0
+        # Stop rather than exceed the job timeout or retry earlier than requested.
+        if delay > 60:
+            raise RuntimeError(f"Discord requested a long retry delay ({delay}s); retry next run.")
+        print(f"[WARN] Discord rate limited; retrying in {delay + 0.1:.2f}s.")
+        time.sleep(delay + 0.1)
 
 def main() -> int:
     if TEST_NOTIFICATION:
@@ -239,10 +264,13 @@ def main() -> int:
     print(f"[INFO] Found {len(new_codes)} NEW code(s): {', '.join(new_codes)}")
 
     # Notify one embed per code, making each code easy to copy on Discord.
-    # Save state only after notifications succeed, so a transient webhook failure
-    # can be retried on the next Actions run.
+    # Checkpoint successful notifications. Keep pending codes out of the state
+    # so the next run can resume if a later notification fails.
+    delivered = sorted(old_codes)
     for code in new_codes:
         send_discord(code)
+        delivered.append(code)
+        save_state(delivered)
 
     save_state(current)
     return 0
